@@ -126,6 +126,44 @@ def evaluate_loss(model: torch.nn.Module, loader: DataLoader, device: torch.devi
     return total / max(count, 1)
 
 
+def load_local_weights(
+    model: torch.nn.Module,
+    optimizer: torch.optim.Optimizer,
+    lr_scheduler: torch.optim.lr_scheduler._LRScheduler,
+    args,
+    device: torch.device,
+) -> Tuple[int, float]:
+    start_epoch = 1
+    best_val = float("inf")
+
+    if not args.weights_path:
+        return start_epoch, best_val
+
+    weights_path = Path(args.weights_path)
+    if not weights_path.exists():
+        raise FileNotFoundError(f"Weights file not found: {weights_path}")
+
+    checkpoint = torch.load(weights_path, map_location=device)
+    model_state = checkpoint["model"] if isinstance(checkpoint, dict) and "model" in checkpoint else checkpoint
+    model.load_state_dict(model_state, strict=args.strict_load)
+    print(f"Loaded model weights from: {weights_path}")
+
+    if args.resume and isinstance(checkpoint, dict):
+        if "optimizer" in checkpoint:
+            optimizer.load_state_dict(checkpoint["optimizer"])
+            print("Loaded optimizer state.")
+        if "epoch" in checkpoint:
+            start_epoch = int(checkpoint["epoch"]) + 1
+        if "val_loss" in checkpoint:
+            best_val = float(checkpoint["val_loss"])
+        if "lr_scheduler" in checkpoint:
+            lr_scheduler.load_state_dict(checkpoint["lr_scheduler"])
+            print("Loaded lr scheduler state.")
+        print(f"Resume enabled. Training will continue from epoch {start_epoch}.")
+
+    return start_epoch, best_val
+
+
 def train(args):
     device = torch.device("cuda" if torch.cuda.is_available() and not args.cpu else "cpu")
     print(f"Using device: {device}")
@@ -166,9 +204,9 @@ def train(args):
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    best_val = float("inf")
+    start_epoch, best_val = load_local_weights(model, optimizer, lr_scheduler, args, device)
 
-    for epoch in range(1, args.epochs + 1):
+    for epoch in range(start_epoch, args.epochs + 1):
         model.train()
         running = 0.0
 
@@ -197,6 +235,7 @@ def train(args):
             "epoch": epoch,
             "model": model.state_dict(),
             "optimizer": optimizer.state_dict(),
+            "lr_scheduler": lr_scheduler.state_dict(),
             "train_loss": train_loss,
             "val_loss": val_loss,
             "args": vars(args),
@@ -225,6 +264,9 @@ def parse_args():
     parser.add_argument("--lr", type=float, default=0.005)
     parser.add_argument("--lr-step", type=int, default=5)
     parser.add_argument("--log-interval", type=int, default=20)
+    parser.add_argument("--weights-path", type=Path, default=None, help="Local checkpoint/weights file path")
+    parser.add_argument("--resume", action="store_true", help="Resume optimizer/lr scheduler/epoch from checkpoint")
+    parser.add_argument("--strict-load", action="store_true", help="Use strict=True when loading model state_dict")
 
     parser.add_argument("--val-scene", type=str, default=None, help="Use one scene as validation set, e.g. Hadsundvej")
     parser.add_argument("--val-ratio", type=float, default=0.2, help="Random validation ratio if --val-scene is not set")
