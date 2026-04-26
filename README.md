@@ -1,44 +1,68 @@
+
+
 # data-rainsnow
 
 #### 介绍
-{**以下是 Gitee 平台说明，您可以替换此简介**
-Gitee 是 OSCHINA 推出的基于 Git 的代码托管平台（同时支持 SVN）。专为开发者提供稳定、高效、安全的云端软件开发协作平台
-无论是个人、团队、或是企业，都能够用 Gitee 实现代码托管、项目管理、协作开发。企业项目请看 [https://gitee.com/enterprises](https://gitee.com/enterprises)}
 
-#### 软件架构
-软件架构说明
+AAU RainSnow 数据集是一个用于雨雪检测和分割的多模态（RGB + Thermal）数据集。该数据集包含多个场景的同步RGB和热成像图像对，带有像素级标注，可用于训练和评估雨雪检测算法。
 
+#### 数据集结构
 
-#### 安装教程
+```
+data-rainsnow/
+├── Egensevej/
+│   ├── Egensevej-1/          # 场景1
+│   │   ├── cam1-*.png        # RGB相机1帧
+│   │   ├── cam2-*.png        # RGB相机2帧
+│   │   ├── cam1.mkv          # 相机1原始视频
+│   │   ├── cam2.mkv          # 相机2原始视频
+│   │   ├── rgbMasks/         # RGB分割掩码
+│   │   │   ├── maskNoDontCare/   # 不包含DontCare区域的掩码
+│   │   │   └── maskOnlyDontCare/ # 仅DontCare区域掩码
+│   │   ├── thermalMasks/     # 热成像分割掩码
+│   │   ├── Egensevej-1-calib.yml  # 相机标定参数
+│   │   ├── Egensevej-1-mask.png   # 全局掩码
+│   │   └── Egensevej-1-mask-thermal.png
+│   ├── Egensevej-2/          # 场景2
+│   ├── Egensevej-3/          # 场景3
+│   ├── Egensevej-4/          # 场景4
+│   └── Egensevej-5/          # 场景5
+```
 
-1.  xxxx
-2.  xxxx
-3.  xxxx
+#### 数据说明
 
-#### 使用说明
+- **cam1/cam2**: 双目RGB相机采集的图像
+- **rgbMasks**: RGB图像的像素级语义分割标注
+  - `maskNoDontCare`: 包含雨雪标注，不包含DontCare区域
+  - `maskOnlyDontCare`: 仅包含DontCare区域（不参与训练的区域）
+- **thermalMasks**: 热成像图像的分割标注
+- **calib.yml**: 相机内外参数标定文件
 
-1.  annotate
-python annotate.py --rgb-json 
-2.  train
+#### 使用方法
+
+1. **数据标注**
+```bash
+python annotate.py --rgb-json <标注文件路径>
+```
+
+2. **训练检测模型**
+```bash
 python train_detector.py \
   --ann-file aauRainSnow-rgb.json \
-  --data-root path1 \
-  --output-dir path2
-3.  xxxx
+  --data-root <数据根目录路径> \
+  --output-dir <输出目录路径>
+```
+
+#### 数据集特点
+
+- 多模态：同时包含RGB和热成像数据
+- 多场景：涵盖5个不同监控场景
+- 像素级标注：提供细致的雨雪区域分割标注
+- 同步采集：RGB和热成像图像 temporal 对齐
 
 #### 参与贡献
 
-1.  Fork 本仓库
-2.  新建 Feat_xxx 分支
-3.  提交代码
-4.  新建 Pull Request
-
-
-#### 特技
-
-1.  使用 Readme\_XXX.md 来支持不同的语言，例如 Readme\_en.md, Readme\_zh.md
-2.  Gitee 官方博客 [blog.gitee.com](https://blog.gitee.com)
-3.  你可以 [https://gitee.com/explore](https://gitee.com/explore) 这个地址来了解 Gitee 上的优秀开源项目
-4.  [GVP](https://gitee.com/gvp) 全称是 Gitee 最有价值开源项目，是综合评定出的优秀开源项目
-5.  Gitee 官方提供的使用手册 [https://gitee.com/help](https://gitee.com/help)
-6.  Gitee 封面人物是一档用来展示 Gitee 会员风采的栏目 [https://gitee.com/gitee-stars/](https://gitee.com/gitee-stars/)
+1. Fork 本仓库
+2. 新建 Feat_xxx 分支
+3. 提交代码
+4. 新建 Pull Request
