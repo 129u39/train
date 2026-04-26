@@ -1,283 +1,243 @@
 import argparse
 import json
-import os
 import random
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+import os
+import yaml
+import sys
+import logging
 
-import torch
-from PIL import Image
-from pycocotools.coco import COCO
-from torch.utils.data import DataLoader, Dataset
-from torchvision.models.detection import fasterrcnn_resnet50_fpn
-from torchvision.models.detection.faster_rcnn import FastRCNNPredictor
+from ultralytics import YOLO
 
 
-class AauRainSnowCocoDataset(Dataset):
-    def __init__(self, root_dir: Path, ann_file: Path, image_ids: Optional[List[int]] = None):
-        self.root_dir = Path(root_dir)
-        self.coco = COCO(str(ann_file))
-        self.ids = image_ids if image_ids is not None else list(self.coco.imgs.keys())
+# -----------------------------
+# Logger（关键）
+# -----------------------------
+def setup_logger(log_file):
+    logger = logging.getLogger()
+    logger.setLevel(logging.INFO)
 
-    def __len__(self) -> int:
-        return len(self.ids)
+    formatter = logging.Formatter(
+        "%(asctime)s | %(levelname)s | %(message)s"
+    )
 
-    def __getitem__(self, idx: int):
-        image_id = self.ids[idx]
-        img_info = self.coco.loadImgs([image_id])[0]
-        image_path = self.root_dir / img_info["file_name"]
+    fh = logging.FileHandler(log_file)
+    fh.setFormatter(formatter)
 
-        image = Image.open(image_path).convert("RGB")
-        image_tensor = torch.as_tensor(
-            torch.ByteTensor(torch.ByteStorage.from_buffer(image.tobytes()))
-            .view(image.size[1], image.size[0], 3)
-            .numpy(),
-            dtype=torch.float32,
-        ).permute(2, 0, 1) / 255.0
+    ch = logging.StreamHandler(sys.stdout)
+    ch.setFormatter(formatter)
 
-        ann_ids = self.coco.getAnnIds(imgIds=[image_id])
-        anns = self.coco.loadAnns(ann_ids)
+    logger.addHandler(fh)
+    logger.addHandler(ch)
 
-        boxes = []
-        labels = []
-        areas = []
-        iscrowd = []
-
-        for ann in anns:
-            x, y, w, h = ann["bbox"]
-            if w <= 0 or h <= 0:
-                continue
-            boxes.append([x, y, x + w, y + h])
-            labels.append(int(ann["category_id"]))
-            areas.append(float(ann.get("area", w * h)))
-            iscrowd.append(int(ann.get("iscrowd", 0)))
-
-        if len(boxes) == 0:
-            boxes = torch.zeros((0, 4), dtype=torch.float32)
-            labels = torch.zeros((0,), dtype=torch.int64)
-            areas = torch.zeros((0,), dtype=torch.float32)
-            iscrowd = torch.zeros((0,), dtype=torch.int64)
-        else:
-            boxes = torch.tensor(boxes, dtype=torch.float32)
-            labels = torch.tensor(labels, dtype=torch.int64)
-            areas = torch.tensor(areas, dtype=torch.float32)
-            iscrowd = torch.tensor(iscrowd, dtype=torch.int64)
-
-        target = {
-            "boxes": boxes,
-            "labels": labels,
-            "image_id": torch.tensor([image_id], dtype=torch.int64),
-            "area": areas,
-            "iscrowd": iscrowd,
-        }
-
-        return image_tensor, target
+    return logger
 
 
-def collate_fn(batch):
-    return tuple(zip(*batch))
+class LoggerWriter:
+    def __init__(self, level):
+        self.level = level
+
+    def write(self, message):
+        if message.strip():
+            self.level(message.strip())
+
+    def flush(self):
+        pass
 
 
-def get_scene_from_filename(file_name: str) -> str:
-    return file_name.replace("\\", "/").split("/")[0]
-
-
-def split_image_ids_by_scene(ann_file: Path, val_scene: Optional[str], val_ratio: float, seed: int) -> Tuple[List[int], List[int]]:
-    with open(ann_file, "r", encoding="utf-8") as f:
+# -----------------------------
+# COCO → YOLO（软链接）
+# -----------------------------
+def convert_coco_to_yolo(ann_file, output_dir, images_root, split_ids, split_name):
+    with open(ann_file, "r") as f:
         data = json.load(f)
 
-    image_items = data["images"]
-    if val_scene:
-        train_ids = [img["id"] for img in image_items if get_scene_from_filename(img["file_name"]) != val_scene]
-        val_ids = [img["id"] for img in image_items if get_scene_from_filename(img["file_name"]) == val_scene]
-    else:
-        all_ids = [img["id"] for img in image_items]
-        rng = random.Random(seed)
-        rng.shuffle(all_ids)
-        split_idx = int(len(all_ids) * (1.0 - val_ratio))
-        train_ids = all_ids[:split_idx]
-        val_ids = all_ids[split_idx:]
+    images = {img["id"]: img for img in data["images"]}
+    annotations = data["annotations"]
 
-    if len(val_ids) == 0:
-        raise ValueError("Validation split is empty. Use --val-scene or adjust --val-ratio.")
+    out_img_dir = output_dir / "images" / split_name
+    out_lbl_dir = output_dir / "labels" / split_name
 
-    return train_ids, val_ids
+    out_img_dir.mkdir(parents=True, exist_ok=True)
+    out_lbl_dir.mkdir(parents=True, exist_ok=True)
 
+    ann_map = {}
+    for ann in annotations:
+        ann_map.setdefault(ann["image_id"], []).append(ann)
 
-def build_model(num_classes: int) -> torch.nn.Module:
-    model = fasterrcnn_resnet50_fpn(weights="DEFAULT")
-    in_features = model.roi_heads.box_predictor.cls_score.in_features
-    model.roi_heads.box_predictor = FastRCNNPredictor(in_features, num_classes)
-    return model
+    missing, linked = 0, 0
 
+    for img_id in split_ids:
+        img = images[img_id]
+        img_path = Path(images_root) / img["file_name"]
 
-def evaluate_loss(model: torch.nn.Module, loader: DataLoader, device: torch.device) -> float:
-    model.train()
-    total = 0.0
-    count = 0
-    with torch.no_grad():
-        for images, targets in loader:
-            images = [img.to(device) for img in images]
-            targets = [{k: v.to(device) for k, v in t.items()} for t in targets]
-            loss_dict = model(images, targets)
-            loss = sum(loss_dict.values())
-            total += float(loss.item())
-            count += 1
-    return total / max(count, 1)
+        # fallback
+        if not img_path.exists():
+            alt = Path(images_root) / Path(img["file_name"]).name
+            if alt.exists():
+                img_path = alt
+            else:
+                print(f"❌ Missing: {img_path}")
+                missing += 1
+                continue
 
+        dst_img = out_img_dir / img_path.name
 
-def load_local_weights(
-    model: torch.nn.Module,
-    optimizer: torch.optim.Optimizer,
-    lr_scheduler: torch.optim.lr_scheduler._LRScheduler,
-    args,
-    device: torch.device,
-) -> Tuple[int, float]:
-    start_epoch = 1
-    best_val = float("inf")
+        # 软链接
+        if not dst_img.exists():
+            try:
+                os.symlink(img_path.resolve(), dst_img)
+            except Exception:
+                import shutil
+                shutil.copy(img_path, dst_img)
 
-    if not args.weights_path:
-        return start_epoch, best_val
+        linked += 1
 
-    weights_path = Path(args.weights_path)
-    if not weights_path.exists():
-        raise FileNotFoundError(f"Weights file not found: {weights_path}")
+        # label
+        h, w = img["height"], img["width"]
+        label_path = out_lbl_dir / (dst_img.stem + ".txt")
 
-    checkpoint = torch.load(weights_path, map_location=device)
-    model_state = checkpoint["model"] if isinstance(checkpoint, dict) and "model" in checkpoint else checkpoint
-    model.load_state_dict(model_state, strict=args.strict_load)
-    print(f"Loaded model weights from: {weights_path}")
+        with open(label_path, "w") as f:
+            for ann in ann_map.get(img_id, []):
+                cls = ann["category_id"] - 1
+                x, y, bw, bh = ann["bbox"]
 
-    if args.resume and isinstance(checkpoint, dict):
-        if "optimizer" in checkpoint:
-            optimizer.load_state_dict(checkpoint["optimizer"])
-            print("Loaded optimizer state.")
-        if "epoch" in checkpoint:
-            start_epoch = int(checkpoint["epoch"]) + 1
-        if "val_loss" in checkpoint:
-            best_val = float(checkpoint["val_loss"])
-        if "lr_scheduler" in checkpoint:
-            lr_scheduler.load_state_dict(checkpoint["lr_scheduler"])
-            print("Loaded lr scheduler state.")
-        print(f"Resume enabled. Training will continue from epoch {start_epoch}.")
+                xc = (x + bw / 2) / w
+                yc = (y + bh / 2) / h
+                bw /= w
+                bh /= h
 
-    return start_epoch, best_val
+                f.write(f"{cls} {xc} {yc} {bw} {bh}\n")
+
+    print(f"✅ Linked: {linked}, ❌ Missing: {missing}")
 
 
+# -----------------------------
+# Split
+# -----------------------------
+def split_dataset(ann_file, val_ratio=0.2, seed=42):
+    with open(ann_file, "r") as f:
+        data = json.load(f)
+
+    ids = [img["id"] for img in data["images"]]
+    random.Random(seed).shuffle(ids)
+
+    split = int(len(ids) * (1 - val_ratio))
+    return ids[:split], ids[split:]
+
+
+# -----------------------------
+# YAML
+# -----------------------------
+def create_yaml(output_dir):
+    names = ["person","bicycle","car","motorcycle","airplane","bus","train","truck","boat",
+             "traffic light","fire hydrant","stop sign","parking meter","bench","bird","cat",
+             "dog","horse","sheep","cow","elephant","bear","zebra","giraffe","backpack",
+             "umbrella","handbag","tie","suitcase","frisbee","skis","snowboard","sports ball",
+             "kite","baseball bat","baseball glove","skateboard","surfboard","tennis racket",
+             "bottle","wine glass","cup","fork","knife","spoon","bowl","banana","apple",
+             "sandwich","orange","broccoli","carrot","hot dog","pizza","donut","cake",
+             "chair","couch","potted plant","bed","dining table","toilet","tv","laptop",
+             "mouse","remote","keyboard","cell phone","microwave","oven","toaster","sink",
+             "refrigerator","book","clock","vase","scissors","teddy bear","hair drier","toothbrush"]
+
+    yaml_path = output_dir / "data.yaml"
+
+    with open(yaml_path, "w") as f:
+        yaml.dump({
+            "path": str(output_dir),
+            "train": "images/train",
+            "val": "images/val",
+            "names": {i: n for i, n in enumerate(names)}
+        }, f)
+
+    return yaml_path
+
+
+# -----------------------------
+# Train
+# -----------------------------
 def train(args):
-    device = torch.device("cuda" if torch.cuda.is_available() and not args.cpu else "cpu")
-    print(f"Using device: {device}")
-
-    train_ids, val_ids = split_image_ids_by_scene(args.ann_file, args.val_scene, args.val_ratio, args.seed)
-    print(f"Train images: {len(train_ids)} | Val images: {len(val_ids)}")
-
-    train_ds = AauRainSnowCocoDataset(args.data_root, args.ann_file, train_ids)
-    val_ds = AauRainSnowCocoDataset(args.data_root, args.ann_file, val_ids)
-
-    train_loader = DataLoader(
-        train_ds,
-        batch_size=args.batch_size,
-        shuffle=True,
-        num_workers=args.num_workers,
-        collate_fn=collate_fn,
-    )
-    val_loader = DataLoader(
-        val_ds,
-        batch_size=args.batch_size,
-        shuffle=False,
-        num_workers=args.num_workers,
-        collate_fn=collate_fn,
-    )
-
-    # COCO category ids in this dataset follow standard 1..80 mapping.
-    num_classes = 81  # 80 classes + background
-    model = build_model(num_classes).to(device)
-
-    optimizer = torch.optim.SGD(
-        [p for p in model.parameters() if p.requires_grad],
-        lr=args.lr,
-        momentum=0.9,
-        weight_decay=0.0005,
-    )
-    lr_scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=args.lr_step, gamma=0.1)
 
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    start_epoch, best_val = load_local_weights(model, optimizer, lr_scheduler, args, device)
+    # ⭐ 日志初始化
+    log_file = output_dir / "train.log"
+    logger = setup_logger(log_file)
 
-    for epoch in range(start_epoch, args.epochs + 1):
-        model.train()
-        running = 0.0
+    sys.stdout = LoggerWriter(logger.info)
+    sys.stderr = LoggerWriter(logger.error)
 
-        for step, (images, targets) in enumerate(train_loader, start=1):
-            images = [img.to(device) for img in images]
-            targets = [{k: v.to(device) for k, v in t.items()} for t in targets]
+    print("🚀 Training started...")
 
-            loss_dict = model(images, targets)
-            loss = sum(loss_dict.values())
+    # split
+    train_ids, val_ids = split_dataset(args.ann_file)
 
-            optimizer.zero_grad()
-            loss.backward()
-            optimizer.step()
+    # convert
+    convert_coco_to_yolo(args.ann_file, output_dir, args.data_root, train_ids, "train")
+    convert_coco_to_yolo(args.ann_file, output_dir, args.data_root, val_ids, "val")
 
-            running += float(loss.item())
+    # check
+    train_dir = output_dir / "images/train"
+    if len(list(train_dir.glob("*"))) == 0:
+        raise RuntimeError("❌ No images found. Check data-root!")
 
-            if step % args.log_interval == 0:
-                print(f"Epoch {epoch}/{args.epochs} Step {step}/{len(train_loader)} Loss {loss.item():.4f}")
+    # yaml
+    yaml_path = create_yaml(output_dir)
 
-        train_loss = running / max(len(train_loader), 1)
-        val_loss = evaluate_loss(model, val_loader, device)
+    # train
+    model = YOLO(args.model)
 
-        print(f"Epoch {epoch} done | train_loss={train_loss:.4f} | val_loss={val_loss:.4f}")
+    results = model.train(
+        data=str(yaml_path),
+        epochs=args.epochs,
+        batch=args.batch,
+        imgsz=args.imgsz,
+        device="cpu",
+        project=str(output_dir.parent),
+        name=output_dir.name,
+        exist_ok=True,
+        save=True,
+        save_period=-1,
+        verbose=True,
+        plots=True
+    )
 
-        ckpt = {
-            "epoch": epoch,
-            "model": model.state_dict(),
-            "optimizer": optimizer.state_dict(),
-            "lr_scheduler": lr_scheduler.state_dict(),
-            "train_loss": train_loss,
-            "val_loss": val_loss,
-            "args": vars(args),
-        }
-        torch.save(ckpt, output_dir / f"checkpoint_epoch_{epoch}.pth")
+    # metrics
+    metrics = results.results_dict
+    print("\n📊 mAP50:", metrics.get("metrics/mAP50(B)"))
+    print("📊 mAP50-95:", metrics.get("metrics/mAP50-95(B)"))
 
-        if val_loss < best_val:
-            best_val = val_loss
-            torch.save(ckpt, output_dir / "best_model.pth")
-            print(f"Saved best model with val_loss={best_val:.4f}")
+    with open(output_dir / "metrics.json", "w") as f:
+        json.dump(metrics, f, indent=2)
 
-        lr_scheduler.step()
-
-    print("Training finished.")
+    print("\n✅ Training completed")
+    print(f"📦 last.pt → {output_dir}/weights/last.pt")
+    print(f"🏆 best.pt → {output_dir}/weights/best.pt")
+    print(f"📝 log → {log_file}")
 
 
+# -----------------------------
+# CLI
+# -----------------------------
 def parse_args():
-    parser = argparse.ArgumentParser(description="Train Faster R-CNN on AAU RainSnow COCO annotations")
-    parser.add_argument("--data-root", type=Path, default=Path("."), help="Dataset root directory")
-    parser.add_argument("--ann-file", type=Path, default=Path("aauRainSnow-rgb.json"), help="COCO annotation file")
-    parser.add_argument("--output-dir", type=Path, default=Path("runs/fasterrcnn"), help="Output checkpoint directory")
+    parser = argparse.ArgumentParser()
 
-    parser.add_argument("--epochs", type=int, default=10)
-    parser.add_argument("--batch-size", type=int, default=2)
-    parser.add_argument("--num-workers", type=int, default=4)
-    parser.add_argument("--lr", type=float, default=0.005)
-    parser.add_argument("--lr-step", type=int, default=5)
-    parser.add_argument("--log-interval", type=int, default=20)
-    parser.add_argument("--weights-path", type=Path, default=None, help="Local checkpoint/weights file path")
-    parser.add_argument("--resume", action="store_true", help="Resume optimizer/lr scheduler/epoch from checkpoint")
-    parser.add_argument("--strict-load", action="store_true", help="Use strict=True when loading model state_dict")
+    parser.add_argument("--ann-file", type=Path, required=True)
+    parser.add_argument("--data-root", type=Path, required=True)
+    parser.add_argument("--output-dir", type=Path, default="runs/detector")
 
-    parser.add_argument("--val-scene", type=str, default=None, help="Use one scene as validation set, e.g. Hadsundvej")
-    parser.add_argument("--val-ratio", type=float, default=0.2, help="Random validation ratio if --val-scene is not set")
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--cpu", action="store_true", help="Force CPU training")
+    parser.add_argument("--model", default="yolov8n.pt")
+    parser.add_argument("--epochs", type=int, default=100)
+    parser.add_argument("--batch", type=int, default=8)
+    parser.add_argument("--imgsz", type=int, default=640)
+
+    parser.add_argument("--cpu", action="store_true")
 
     return parser.parse_args()
 
 
 if __name__ == "__main__":
     args = parse_args()
-    random.seed(args.seed)
-    torch.manual_seed(args.seed)
     train(args)
